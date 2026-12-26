@@ -34,7 +34,7 @@ linear_regression_db <- function(df, y_var = NULL, sample_size = NULL, auto_coun
   grouped_count <- length(group_vars(df))
   n_cols <- length(col_names) - grouped_count
 
-  x_vars <- col_names[col_names != expr_text(y_var)]
+  x_vars <- col_names[col_names != as_label(y_var)]
   if (grouped_count > 0) x_vars <- setdiff(x_vars, group_vars(df))
 
   if (n_cols == 2) {
@@ -118,111 +118,148 @@ simple_linear_regression_db <- function(df, x, y) {
 }
 
 mlr <- function(df, ..., y_var, sample_size = NULL, auto_count = FALSE) {
-  if (is.null(sample_size)) {
-    if (auto_count) {
-      sample_size <- pull(tally(df))
-    } else {
-      cli::cli_abort("No sample size provided, and auto_count is set to FALSE")
-    }
+  if (is.null(sample_size) && !auto_count) {
+    cli::cli_abort("No sample size provided, and auto_count is set to FALSE")
   }
 
   y_var <- enquo(y_var)
   y_text <- as_label(y_var)
 
   grouping_vars <- group_vars(df)
-  vars_count <- length(grouping_vars)
+  col_names <- tbl_vars(df)
 
-  x_vars <- tbl_vars(df)
-  x_vars <- x_vars[x_vars != y_text]
-  if (vars_count > 0) x_vars <- map(grouping_vars, ~ x_vars[x_vars != .x])[[1]]
-  x_vars <- syms(x_vars)
+  x_names <- col_names[col_names != y_text]
+  if (length(grouping_vars) > 0) {
+    x_names <- setdiff(x_names, grouping_vars)
+  }
+  x_vars <- syms(x_names)
+  k <- length(x_vars)
 
   all_vars <- c(x_vars, ensym(y_var))
+  pop <- if (auto_count) expr(n()) else sample_size
 
-  all_f_mapped <- map(
-    all_vars, ~ {
-      y <- .x
-      map(
-        all_vars, ~ {
-          xy <- c(as_label(.x), as_label(y))
-          pop <- ifelse(auto_count, expr(n()), sample_size)
-          list(
-            # f = ind_f(!!.x, !!y, sample_size, vars_count),
-            f = expr(
-              sum(!!.x * !!y, na.rm = TRUE) - ((sum(!!.x, na.rm = TRUE) * sum(!!y, na.rm = TRUE)) / !!pop)
-            ),
-            name = paste0(xy[order(xy)], collapse = "_")
-          )
-        }
+  # Index summary columns by position and avoid all input column names so
+  # sequential summarise() evaluation cannot shadow user columns.
+  prefix <- "mdb_"
+  while (any(startsWith(col_names, prefix))) {
+    prefix <- paste0(prefix, "x_")
+  }
+
+  pair_exprs <- list()
+  for (i in seq_len(k)) {
+    for (j in i:(k + 1L)) {
+      nm <- paste0(prefix, "s_", i, "_", j)
+      xi <- all_vars[[i]]
+      xj <- all_vars[[j]]
+      pair_exprs[[nm]] <- expr(
+        sum(!!xi * !!xj, na.rm = TRUE) - ((sum(!!xi, na.rm = TRUE) * sum(!!xj, na.rm = TRUE)) / !!pop)
       )
     }
-  )
-  all_f <- flatten(all_f_mapped)
-  all_f <- set_names(
-    map(all_f, ~ .x$f),
-    map(all_f, ~ .x$name)
-  )
-
-  # Deduping field combos, decreases number of calcs inside DB
-  unique_f <- map(
-    unique(names(all_f)),
-    ~ all_f[names(all_f) == .x][[1]]
-  )
-  unique_f <- set_names(unique_f, unique(names(all_f)))
+  }
 
   all_means <- map(all_vars, ~ expr(mean(!!.x, na.rm = TRUE)))
-  all_means <- set_names(all_means, ~ paste0("mean_", all_vars))
+  all_means <- set_names(all_means, paste0(prefix, "m_", seq_along(all_vars)))
 
-  all_fm <- c(unique_f, all_means)
+  n_name <- paste0(prefix, "n")
+  all_fm <- c(pair_exprs, all_means)
+  if (auto_count) {
+    all_fm <- c(all_fm, set_names(list(expr(n())), n_name))
+  }
 
   # Send all operations to the DB simultaneously
   ests_df <- summarise(df, !!!all_fm)
-  ests_df <- collect(ests_df)
+  ests_df <- ungroup(collect(ests_df))
 
   ests_list <- as.list(ests_df)
+  n_groups <- nrow(ests_df)
 
-  xm_names <- names(all_f)[!grepl(y_text, names(all_f))]
-  xm <- prepare_matrix(ests_list, xm_names, length(x_vars))
+  if (n_groups == 0L) {
+    res <- as_tibble(
+      set_names(rep(list(numeric(0)), k + 1L), c("(Intercept)", x_names))
+    )
+    return(bind_cols(ests_df[, grouping_vars, drop = FALSE], res))
+  }
 
-  ym_names <- names(all_f)[grepl(y_text, names(all_f))]
-  ym_names <- unique(ym_names)[1:length(x_vars)]
-  ym <- prepare_matrix(ests_list, ym_names, length(x_vars))
-
-  coefs <- map(
-    seq_len(vars_count + 1),
-    ~ as.numeric(solve(xm[[.x]], ym[[.x]]))
-  )
-
-  intercept <- map(
-    seq_len(vars_count + 1), ~ {
-      y <- .x
-      x_f <- map(
-        seq_len(length(x_vars)), ~ {
-          x_name <- paste0("mean_", x_vars[.x])
-          x_mean <- ests_list[names(ests_list) == x_name][[1]][y]
-          expr((!!coefs[[y]][.x] * !!x_mean))
-        }
-      )
-      y_name <- paste0("mean_", y_text)
-      y_mean <- ests_list[names(ests_list) == y_name][[1]][y]
-      int_f <- reduce(
-        c(y_mean, x_f),
-        function(l, r) expr(!!l - !!r)
-      )
-      eval(int_f)
+  xm_names <- character(k * k)
+  idx <- 1L
+  for (j in seq_len(k)) {
+    for (i in seq_len(k)) {
+      lo <- min(i, j)
+      hi <- max(i, j)
+      xm_names[idx] <- paste0(prefix, "s_", lo, "_", hi)
+      idx <- idx + 1L
     }
-  )
+  }
+  xm <- prepare_matrix(ests_list, xm_names, k)
 
-  res <- transpose(coefs)
-  res <- set_names(res, x_vars)
-  res <- c(list("(Intercept)" = intercept), res)
-  res <- map_df(transpose(res), ~.x)
-  bind_cols(ests_df[, grouping_vars], res)
+  ym_names <- paste0(prefix, "s_", seq_len(k), "_", k + 1L)
+  ym <- prepare_matrix(ests_list, ym_names, k)
+
+  x_mean_names <- paste0(prefix, "m_", seq_len(k))
+  y_mean_name <- paste0(prefix, "m_", k + 1L)
+
+  rows <- map(seq_len(n_groups), function(g) {
+    n_g <- if (auto_count) as.numeric(ests_list[[n_name]][g]) else sample_size
+    x_means_g <- vapply(
+      x_mean_names,
+      function(nm) as.numeric(ests_list[[nm]][g]),
+      numeric(1)
+    )
+    y_mean_g <- as.numeric(ests_list[[y_mean_name]][g])
+    col_scale <- diag(xm[[g]]) + n_g * (x_means_g^2)
+    beta <- solve_psd(xm[[g]], ym[[g]], col_scale = col_scale)
+    kept <- !is.na(beta)
+    int_g <- y_mean_g - sum(beta[kept] * x_means_g[kept])
+    set_names(as.list(c(int_g, beta)), c("(Intercept)", x_names))
+  })
+
+  res <- map_df(rows, ~ .x)
+  bind_cols(ests_df[, grouping_vars, drop = FALSE], res)
+}
+
+# Sequential LDL^T solver in predictor order that sets collinear or constant
+# predictors to NA_real_ to match stats::lm().
+solve_psd <- function(a, b, col_scale = diag(a), tol = 1e-7) {
+  k <- nrow(a)
+  l_mat <- matrix(0, k, k)
+  d <- numeric(k)
+  kept <- logical(k)
+
+  for (j in seq_len(k)) {
+    prev <- which(kept)
+    s <- a[j, j]
+    if (length(prev) > 0L) {
+      s <- s - sum(l_mat[j, prev]^2 * d[prev])
+    }
+    scale_j <- col_scale[j]
+    if (is.na(scale_j) || is.na(s) || scale_j <= 0 || s <= tol^2 * scale_j) {
+      next
+    }
+    kept[j] <- TRUE
+    d[j] <- s
+    l_mat[j, j] <- 1
+    if (j < k) {
+      for (i in (j + 1L):k) {
+        val <- a[i, j]
+        if (length(prev) > 0L) {
+          val <- val - sum(l_mat[i, prev] * l_mat[j, prev] * d[prev])
+        }
+        l_mat[i, j] <- val / s
+      }
+    }
+  }
+
+  beta <- rep(NA_real_, k)
+  if (any(kept)) {
+    lk <- l_mat[kept, kept, drop = FALSE]
+    dk <- d[kept]
+    u <- forwardsolve(lk, b[kept])
+    beta[kept] <- backsolve(t(lk), u / dk)
+  }
+  beta
 }
 
 prepare_matrix <- function(estimates, field_names, matrix_size) {
-  m <- map(field_names, ~ estimates[.x])
-  m <- flatten(m)
-  m <- transpose(m)
+  m <- transpose(estimates[field_names])
   map(m, ~ matrix(as.numeric(.x), nrow = matrix_size))
 }
